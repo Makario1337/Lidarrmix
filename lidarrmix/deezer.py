@@ -106,7 +106,17 @@ class Deezer:
     def search_albums(self, title: str, artist: str | None = None, limit: int = 20) -> list[dict]:
         q = f'artist:"{artist}" album:"{title}"' if artist else f'album:"{title}"'
         data = self.get("/search", q=q, strict="on", limit=limit)
-        return (data or {}).get("data") or []
+        results = (data or {}).get("data") or []
+        if not results:
+            # Deezer's field index misses some (often newer) artists entirely, while the
+            # plain-text search still finds them. Callers filter by title distance and
+            # track count, so the looser query cannot cause a wrong match on its own.
+            q = f"{artist} {title}" if artist else title
+            data = self.get("/search", q=q, limit=limit)
+            results = (data or {}).get("data") or []
+            if results:
+                log.debug("Deezer field search empty, plain search for '%s' found %d", q, len(results))
+        return results
 
     def artist(self, artist_id: str | int) -> dict | None:
         return self.get(f"/artist/{artist_id}")
