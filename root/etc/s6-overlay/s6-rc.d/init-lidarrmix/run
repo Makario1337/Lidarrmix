@@ -1,0 +1,32 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# Lidarrmix init: default configs, old-install warning, flag-file -> SQLite migration.
+
+mkdir -p /config/extended /config/logs /config/xdg
+
+if [[ ! -f /config/extended.conf ]]; then
+    echo "[lidarrmix] creating default /config/extended.conf"
+    cp /defaults/lidarrmix/extended.conf /config/extended.conf
+fi
+for f in beets-config.yaml beets-config-lidarr.yaml beets-genre-whitelist.txt deemix_config.json; do
+    if [[ ! -f "/config/extended/${f}" ]]; then
+        echo "[lidarrmix] creating default /config/extended/${f}"
+        cp "/defaults/lidarrmix/${f}" "/config/extended/${f}"
+    fi
+done
+
+# Old arr-scripts install still mounted? Its scripts would run next to ours.
+for old in Audio Video AutoConfig AutoArtistAdder QueueCleaner UnmappedFilesCleaner ARLChecker TidalVideoDownloader; do
+    if [[ -e "/custom-services.d/${old}" ]]; then
+        echo "[lidarrmix] *** WARNING: /custom-services.d/${old} from the old arr-scripts install exists."
+        echo "[lidarrmix] *** Remove the /custom-services.d and /custom-cont-init.d volumes, lidarrmix replaces them."
+    fi
+done
+
+if [[ -z ${LSIO_NON_ROOT_USER:-} ]]; then
+    lsiown abc:abc /config/extended.conf
+    lsiown -R abc:abc /config/extended /config/logs /config/xdg
+    HOME=/config s6-setuidgid abc /opt/lidarrmix/bin/lidarrmix-migrate || echo "[lidarrmix] migration failed, see /config/logs/Migrate.log"
+else
+    HOME=/config /opt/lidarrmix/bin/lidarrmix-migrate || echo "[lidarrmix] migration failed, see /config/logs/Migrate.log"
+fi

@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lidarrmix"
+version = "3.0.0"
+description = "Lidarr extended services: Deezer downloads, artist adder, queue cleaner (Python rewrite of arr-scripts/lidarr)"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31",
+    "mutagen>=1.47",
+    "rapidfuzz>=3.0",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+tools = [
+    "beets",
+    "pyacoustid",
+    "pylast",
+    "beautifulsoup4",
+    "langdetect",
+    "deemix",
+    "r128gain",
+    "python-telegram-bot",
+    "apprise",
+]
+test = ["pytest"]
+
+[project.scripts]
+lidarrmix-audio = "lidarrmix.audio:main"
+lidarrmix-autoconfig = "lidarrmix.autoconfig:main"
+lidarrmix-autoartistadder = "lidarrmix.artist_adder:main"
+lidarrmix-queuecleaner = "lidarrmix.queue_cleaner:main"
+lidarrmix-unmappedfilescleaner = "lidarrmix.unmapped_cleaner:main"
+lidarrmix-arlchecker = "lidarrmix.arl_checker:main"
+lidarrmix-migrate = "lidarrmix.migrate:main"
+lidarrmix-mediaservernotify = "lidarrmix.scripts:media_server_notify"
+lidarrmix-plexnotify = "lidarrmix.scripts:media_server_notify"
+lidarrmix-lyricextractor = "lidarrmix.scripts:lyric_extractor"
+lidarrmix-artworkextractor = "lidarrmix.scripts:artwork_extractor"
+lidarrmix-beetstagger = "lidarrmix.scripts:beets_tagger"
+
+[tool.setuptools]
+packages = ["lidarrmix"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

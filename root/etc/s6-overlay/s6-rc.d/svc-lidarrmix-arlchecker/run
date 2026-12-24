@@ -1,0 +1,8 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+export HOME=/config
+if [[ -z ${LSIO_NON_ROOT_USER:-} ]]; then
+    exec s6-setuidgid abc /opt/lidarrmix/bin/lidarrmix-arlchecker
+else
+    exec /opt/lidarrmix/bin/lidarrmix-arlchecker
+fi

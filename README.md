@@ -1,23 +1,99 @@
-# arr-scripts
+# Lidarrmix
 
-Official Home of the scripts that were previously packaged with the "Extended" containers. Designed to be easily implemented/added to [Linuxserver.io](https://www.linuxserver.io/) containers.
+Lidarr with automatic Deezer downloads, built as a single Docker image.
+It is a Python rewrite of the `lidarr` scripts from
+[RandomNinjaAtk/arr-scripts](https://github.com/RandomNinjaAtk/arr-scripts).
 
-## Usage
+What changed compared to arr-scripts:
 
- [Radarr Instructions](https://github.com/RandomNinjaAtk/arr-scripts/tree/main/radarr/readme.md)  
- [Sonarr Instructions](https://github.com/RandomNinjaAtk/arr-scripts/tree/main/sonarr/readme.md)  
- [Lidarr Instructions](https://github.com/RandomNinjaAtk/arr-scripts/tree/main/lidarr/readme.md)  
- [Readarr Instructions](https://github.com/RandomNinjaAtk/arr-scripts/tree/main/readarr/readme.md)  
- [SABnzbd Instructions](https://github.com/RandomNinjaAtk/arr-scripts/tree/main/sabnzbd#/readme.md)
+* **Faster container start.** Everything is installed in the image, so nothing is downloaded or installed when the container starts.
+* **No more loose cache files.** State is kept in one SQLite file, `/config/extended/lidarrmix.db`. It replaces the thousands of flag and cache files under `/config/extended/logs` and `/config/extended/cache`. Existing files are imported once and then deleted.
+* **Readable logs.** Each service has one rotating log, `/config/logs/<Service>.log`, with log levels and a summary line per run. Download-client output goes to `<Service>-clients.log`.
+* **Removed:** Tidal, the Video and TidalVideoDownloader scripts, and SMA.
 
-## WARNING
+## Install
 
-DO NOT USE PORTAINER, it is known to not work and typically breaks things... From the various discussions I've seen in the Arr communities and Linuxserver.io, they tend to trend on saying to avoid it... If your using portainer and this is not functioning as expected, that is likely your problem.... (Example: <https://github.com/RandomNinjaAtk/arr-scripts/discussions/57>)
+Use the image instead of `linuxserver/lidarr`. All linuxserver options (`PUID`, `PGID`, `TZ`, volumes) work the same.
 
-Also see here: <https://wiki.servarr.com/docker-guide#portainer>
+```yaml
+services:
+  lidarr:
+    image: ghcr.io/makario1337/lidarrmix:latest
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Europe/Berlin
+    volumes:
+      - /path/to/config:/config
+      - /path/to/music:/music
+    ports:
+      - 8686:8686
+```
 
-## Support Info
+1. Start the container. On the first start it creates `/config/extended.conf`.
+2. Edit `/config/extended.conf`. Set at least `arlToken` for deemix; without it the less reliable freyr client is used.
+3. Restart the container.
 
-Scripts are provided as-is... Generally, if a script works one time, it will work everytime, that is the nature of scripts... So if you're experiencing an issue that has not been previously reported and is more likely a technical problem of some sort, it is more than likely caused by user error...
+### Coming from arr-scripts
 
-Please note that use of arr-scripts is not supported by the Arr app's community. The scripts do not modify the software/code of the Arr app, all changes to the Arr app are implemented using publicly available API calls.
+* Remove the `/custom-services.d` and `/custom-cont-init.d` volumes. Otherwise the old scripts keep running next to the new ones; the container log warns about this.
+* Your existing `/config/extended.conf` keeps working. Leftover Tidal and Video options are ignored.
+* On the first start the old not-found and downloaded history is imported into the database, keeping the original dates.
+* AutoConfig switches the Lidarr Custom Script entries from the old `*.bash` scripts to the new ones.
+
+## Services
+
+| Service | Setting | What it does |
+|---|---|---|
+| Audio | `enableAudio` | Searches Deezer for Lidarr's missing and cutoff albums, downloads, tags (beets, ReplayGain), optionally converts, and hands them to Lidarr for import |
+| AutoConfig | `enableAutoConfig` | Applies recommended Lidarr settings and adds the custom scripts |
+| AutoArtistAdder | `addDeezerTop*`, `addRelatedArtists` | Adds artists from the Deezer charts or related artists |
+| QueueCleaner | `enableQueueCleaner` | Removes and blocklists failed, stalled or warning queue items |
+| UnmappedFilesCleaner | `enableUnmappedFilesCleaner` | Deletes folders of unmapped files (never a root or artist folder) |
+| ARLChecker | `arlUpdateInterval` | Checks the ARL token and notifies via Telegram, Pushover, ntfy or Apprise when it expires |
+
+Lidarr custom scripts (Settings > Connect), added automatically by AutoConfig, all in `/opt/lidarrmix/bin`:
+
+* `lidarrmix-mediaservernotify` tells **Plex, Jellyfin, Emby and Navidrome** about each import. Every server whose URL and credentials are set in `extended.conf` is notified. Plex, Jellyfin and Emby scan only the artist folder; Navidrome starts its incremental scan. If a media server sees the music under a different path, set `mediaServerPathMap="/music:/data/music"`.
+* `lidarrmix-lyricextractor` writes embedded lyrics to `.lrc` files.
+* `lidarrmix-artworkextractor` saves the embedded cover as `folder.jpg`.
+* `lidarrmix-beetstagger` re-tags imported FLAC albums with beets.
+
+## Is it working?
+
+```sh
+docker logs -f lidarr                       # all services
+tail -f /config/logs/Audio.log              # one service
+```
+
+Every run ends with a summary like:
+
+```
+Audio | Run ok: finished in 14m02s: 812 wanted, 759 skipped notfound, 53 searched, 9 imported, 3 failed, 41 not found
+```
+
+Search without downloading anything:
+
+```sh
+docker exec -it lidarr s6-setuidgid abc lidarrmix-audio --once --dry-run --log-level DEBUG
+```
+
+The run history is in the database:
+
+```sh
+sqlite3 /config/extended/lidarrmix.db "select service, datetime(started,'unixepoch'), status, stats from runs order by id desc limit 10"
+```
+
+The file `/config/logs/deezer-artist-id-not-found.txt` lists artists whose MusicBrainz page has no Deezer link. Adding the link makes the more precise artist search possible.
+
+## Development
+
+```sh
+pip install -e ".[test]"
+pytest
+docker build -t lidarrmix:dev .
+```
+
+## Credits
+
+[arr-scripts](https://github.com/RandomNinjaAtk/arr-scripts) by RandomNinjaAtk, [LinuxServer.io](https://github.com/linuxserver/docker-lidarr), [Lidarr](https://lidarr.audio/), [Beets](https://beets.io/), [deemix](https://deemix.app/), [freyr](https://github.com/miraclx/freyr-js), [r128gain](https://github.com/desbma/r128gain), [ffmpeg](https://ffmpeg.org/)

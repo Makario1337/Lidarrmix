@@ -1,0 +1,198 @@
+"""Audio search/download flow against fake Lidarr + Deezer clients."""
+import datetime as dt
+import logging
+from pathlib import Path
+
+import pytest
+
+from lidarrmix import config
+from lidarrmix.audio import AudioRun
+from lidarrmix.config import Settings
+from lidarrmix.db import DB
+from lidarrmix.log import RunStats
+from lidarrmix.runner import Context
+
+TODAY = dt.date.today()
+
+
+def album(title="The Album", days_old=400, tracks=(10, 12), artist_mbid="mb-artist", deezer=("27",),
+          releases=None):
+    return {
+        "id": 1, "title": title, "albumType": "Album", "foreignAlbumId": "mb-album",
+        "releaseDate": (TODAY - dt.timedelta(days=days_old)).isoformat() + "T00:00:00Z",
+        "releases": releases or [{"title": title, "disambiguation": "", "trackCount": t} for t in tracks],
+        "artist": {"artistName": "Some Artist", "foreignArtistId": artist_mbid,
+                   "path": "/music/Some-Artist (US)",
+                   "links": [{"name": "deezer", "url": f"https://www.deezer.com/artist/{d}"} for d in deezer]},
+    }
+
+
+class FakeLidarr:
+    def __init__(self, albums):
+        self.albums = {a["id"]: a for a in albums}
+        self.commands = []
+
+    def album(self, i): return self.albums[i]
+    def wait_idle(self): pass
+    def root_folders(self): return [{"path": "/music"}]
+    def ensure_download_client(self, p): pass
+    def artists(self): return []
+    def command(self, name, **kw): self.commands.append((name, kw))
+
+    def wanted(self, kind, *a):
+        return [{"id": i} for i in self.albums] if kind == "missing" else []
+
+
+class FakeDeezer:
+    def __init__(self, artist_albums=None, albums=None, search=None):
+        self._artist_albums = artist_albums or {}
+        self._albums = albums or {}
+        self._search = search or []
+        self.searches = []
+
+    def artist_albums(self, a): return self._artist_albums.get(a, [])
+    def album(self, i): return self._albums.get(i)
+    def reset_run_cache(self): pass
+
+    def search_albums(self, title, artist=None):
+        self.searches.append((title, artist))
+        return self._search
+
+
+@pytest.fixture
+def make_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "CONFIG_ROOT", tmp_path)
+    monkeypatch.setattr(config, "EXTENDED_DIR", tmp_path / "extended")
+    monkeypatch.setattr(config, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(config, "XDG_DIR", tmp_path / "xdg")
+
+    def make(albums, deezer, dry_run=True, **conf):
+        base = {"downloadPath": str(tmp_path / "dl"), "importPath": str(tmp_path / "import"),
+                "arlToken": "abc", "audioLyricType": "both", "matchDistance": "3"}
+        base.update({k: str(v) for k, v in conf.items()})
+        ctx = Context("Audio", Settings(base), FakeLidarr(albums), DB(tmp_path / "t.db"),
+                      logging.getLogger("t"), dry_run=dry_run, stats=RunStats())
+        run = AudioRun(ctx)
+        run.deezer = deezer
+        return run
+    return make
+
+
+def test_artist_search_match(make_run):
+    dz = FakeDeezer(artist_albums={"27": [{"id": 5, "title": "The Album (Deluxe)", "explicit_lyrics": True},
+                                          {"id": 6, "title": "The Album", "explicit_lyrics": True}]},
+                    albums={5: {"nb_tracks": 20, "explicit_lyrics": True, "release_date": "2020-01-01"},
+                            6: {"nb_tracks": 11, "explicit_lyrics": True, "release_date": "2020-01-01"}})
+    run = make_run([album()], dz)
+    run.run()
+    assert run.stats.counts["dry_run_matches"] == 1
+    assert run.stats.counts.get("not_found", 0) == 0
+    assert dz.searches == []  # matched before fuzzy search
+
+
+def test_clean_pass_used_when_no_explicit(make_run):
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": False}]},
+                    albums={6: {"nb_tracks": 10, "explicit_lyrics": False, "release_date": "2020"}})
+    run = make_run([album()], dz)
+    run.run()
+    assert run.stats.counts["dry_run_matches"] == 1
+    assert len(dz.searches) == 1  # fuzzy search tried in the explicit pass first
+
+
+def test_not_found_is_marked_unless_new(make_run):
+    dz = FakeDeezer()
+    run = make_run([album(days_old=400)], dz, dry_run=False)
+    run.run()
+    assert run.db.notfound_ids() == {1}
+
+    run2 = make_run([album(days_old=3)], FakeDeezer(), dry_run=False)
+    run2.db.clear_notfound()
+    run2.run()
+    assert run2.db.notfound_ids() == set()
+    assert run2.stats.counts["not_found"] == 1
+
+
+def test_unreleased_skipped(make_run):
+    run = make_run([album(days_old=-10)], FakeDeezer())
+    run.run()
+    assert run.stats.counts["unreleased"] == 1 and run.stats.counts.get("searched", 0) == 0
+
+
+def test_various_artists_fuzzy_only_without_artist(make_run):
+    dz = FakeDeezer(search=[{"album": {"id": 9, "title": "Hits 2020"}}],
+                    albums={9: {"nb_tracks": 10, "explicit_lyrics": True, "release_date": "2020"}})
+    run = make_run([album(title="Hits 2020", artist_mbid="89ad4ac3-39f7-470e-963a-56509c546377")], dz)
+    run.run()
+    assert dz.searches[0] == ("Hits 2020", None)
+    assert run.stats.counts["dry_run_matches"] == 1
+
+
+def test_track_count_and_distance_reject(make_run):
+    dz = FakeDeezer(artist_albums={"27": [{"id": 5, "title": "Completely Different", "explicit_lyrics": True},
+                                          {"id": 6, "title": "The Album", "explicit_lyrics": True}]},
+                    albums={5: {"nb_tracks": 10}, 6: {"nb_tracks": 30, "explicit_lyrics": True}})
+    run = make_run([album()], dz)
+    run.run()
+    assert run.stats.counts["not_found"] == 1
+
+
+def test_missing_deezer_link_reported_once(make_run, tmp_path):
+    run = make_run([album(deezer=())], FakeDeezer(), dry_run=False)
+    run.run()
+    run.run()
+    report = (tmp_path / "logs" / "deezer-artist-id-not-found.txt").read_text()
+    assert report.count("mb-artist") == 1
+
+
+def test_download_moves_to_import_and_notifies(make_run, tmp_path, monkeypatch):
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": True}]},
+                    albums={6: {"nb_tracks": 10, "explicit_lyrics": True, "release_date": "2021-05-01"}})
+    run = make_run([album()], dz, dry_run=False)
+
+    def fake_fetch(dz_id):
+        sub = run.cfg.incomplete / "nested"
+        sub.mkdir(parents=True, exist_ok=True)
+        for i in range(10):
+            (sub / f"{i:02d} - Track.mp3").write_bytes(b"x")
+        return 0, []
+    monkeypatch.setattr(run, "fetch", fake_fetch)
+    run.run()
+    target = tmp_path / "import" / "Some Artist-The Album (2021)"
+    assert len(list(target.glob("*.mp3"))) == 10
+    assert run.ctx.lidarr.commands == [("DownloadedAlbumsScan", {"path": str(target)})]
+    assert run.db.download_status("deezer", "6") == "downloaded"
+    assert run.stats.counts["imported"] == 1
+
+
+def test_incomplete_download_marked_failed(make_run, monkeypatch):
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": True}]},
+                    albums={6: {"nb_tracks": 10, "explicit_lyrics": True, "release_date": "2021"}})
+    run = make_run([album()], dz, dry_run=False)
+    calls = []
+
+    def fake_fetch(dz_id):
+        calls.append(dz_id)
+        (run.cfg.incomplete / "01.mp3").write_bytes(b"x")
+        return 1, ["error"]
+    monkeypatch.setattr(run, "fetch", fake_fetch)
+    run.run()
+    assert len(calls) == 2  # one retry
+    assert run.db.download_status("deezer", "6") == "failed"
+    assert run.stats.counts["failed"] == 1
+
+
+@pytest.mark.parametrize("conf,msg", [
+    ({"audioFormat": "native", "audioBitrate": "192"}, "audioBitrate"),
+    ({"audioFormat": "mp3", "audioBitrate": "high"}, "number"),
+    ({"audioFormat": "wav"}, "audioFormat"),
+    ({"dlClientSource": "tidal"}, "Tidal"),
+])
+def test_invalid_settings(make_run, conf, msg):
+    from lidarrmix.config import ConfigError
+    with pytest.raises(ConfigError, match=msg):
+        make_run([album()], FakeDeezer(), **conf)
+
+
+def test_alac_does_not_need_bitrate(make_run):
+    run = make_run([album()], FakeDeezer(), audioFormat="alac", audioBitrate="lossless")
+    assert run.cfg.deemix_quality == "flac"
