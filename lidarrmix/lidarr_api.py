@@ -96,17 +96,27 @@ class Lidarr:
             time.sleep(poll)
 
     # ---- wanted / albums ---------------------------------------------------
-    def wanted(self, kind: str, sort_key: str, direction: str, page_size: int = 1000) -> Iterator[dict]:
-        """Yield all records of /wanted/missing or /wanted/cutoff in API order."""
+    def wanted_pages(self, kind: str, sort_key: str, direction: str,
+                     page_size: int = 250) -> Iterator[tuple[list[dict], int, int]]:
+        """Yield (records, offset, totalRecords) page by page from /wanted/missing or /wanted/cutoff.
+
+        Pages are fetched lazily, so the caller can start working after the first request.
+        Records are small (no embedded artist); albums imported meanwhile shift later pages,
+        anything skipped that way is picked up by the next run.
+        """
         page = 1
         while True:
             data = self.get(f"/wanted/{kind}", page=page, pageSize=page_size,
-                            sortKey=sort_key, sortDirection=direction, includeArtist="true")
+                            sortKey=sort_key, sortDirection=direction, includeArtist="false")
             records = data.get("records") or []
-            yield from records
-            if page * page_size >= data.get("totalRecords", 0) or not records:
+            total = data.get("totalRecords", 0)
+            yield records, (page - 1) * page_size, total
+            if page * page_size >= total or not records:
                 return
             page += 1
+
+    def artist_albums(self, artist_id: int) -> list[dict]:
+        return self.get("/album", artistId=artist_id) or []
 
     def album(self, album_id: int) -> dict:
         return self.get(f"/album/{album_id}")

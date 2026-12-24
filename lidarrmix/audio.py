@@ -274,46 +274,69 @@ class AudioRun:
         sort_key, direction = (("albumType", "ascending") if self.cfg.search_sort == "album"
                                else ("releaseDate", "descending"))
         # dry run: ignore expired not-found entries without deleting them
-        notfound = self.db.notfound_ids(self.cfg.retry_notfound if self.ctx.dry_run else None)
+        self.notfound = self.db.notfound_ids(self.cfg.retry_notfound if self.ctx.dry_run else None)
+        self.done: set[int] = set()
         only, prio = self.resolve_tags()
 
-        def artist_id(r: dict):
-            return r.get("artistId") or (r.get("artist") or {}).get("id")
+        # 1) priority artists: read their albums directly, no need to load the whole wanted list first
+        if prio:
+            self.priority_pass(prio if only is None else prio & only)
 
-        queue: list[tuple[str, int, bool]] = []  # (kind, album id, priority)
-        seen: set[int] = set()
+        # 2) everything else, page by page: searching starts after the first page
         for kind in ("missing", "cutoff"):
-            records = list(self.lidarr.wanted(kind, sort_key, direction))
-            self.stats.inc("wanted", len(records))
-            if only is not None:
-                kept = [r for r in records if artist_id(r) in only]
-                self.stats.inc("skipped_untagged", len(records) - len(kept))
-                records = kept
-            todo = [r for r in records if r["id"] not in notfound and r["id"] not in seen]
-            seen.update(r["id"] for r in todo)
-            self.stats.inc("skipped_notfound", len(records) - len(todo))
-            n_prio = sum(artist_id(r) in prio for r in todo)
-            log.info("%s: %d albums wanted, %d skipped (not found within the last %d days), %d to search%s",
-                     kind.capitalize(), len(records), len(records) - len(todo), self.cfg.retry_notfound, len(todo),
-                     f" ({n_prio} priority)" if n_prio else "")
-            queue += [(kind, r["id"], artist_id(r) in prio) for r in todo]
-
-        # priority artists first (missing before cutoff), otherwise keep Lidarr's sort order
-        queue.sort(key=lambda q: not q[2])
-        total = len(queue)
-        for n, (kind, album_id, is_prio) in enumerate(queue, 1):
-            prefix = f"[{n}/{total} {kind}{' priority' if is_prio else ''}]"
-            try:
-                self.process_album(album_id, prefix)
-            except FatalRunError:
-                raise
-            except Exception as e:
-                self.stats.inc("errors")
-                log.error("%s album %s failed: %s", prefix, album_id, e)
-                log.debug("details", exc_info=True)
+            searched_before = self.stats.counts["searched"]
+            for records, offset, total in self.lidarr.wanted_pages(kind, sort_key, direction):
+                if offset == 0:
+                    self.stats.inc("wanted", total)
+                    log.info("%s: %d albums wanted (Lidarr sort: %s)", kind.capitalize(), total, self.cfg.search_sort)
+                for i, r in enumerate(records, offset + 1):
+                    aid = r["id"]
+                    if aid in self.done:
+                        continue
+                    if only is not None and self._artist_id(r) not in only:
+                        self.stats.inc("skipped_untagged")
+                        continue
+                    if aid in self.notfound:
+                        self.stats.inc("skipped_notfound")
+                        continue
+                    self._process(aid, f"[{kind} {i}/{total}]")
+            log.info("%s: done, %d albums searched", kind.capitalize(),
+                     self.stats.counts["searched"] - searched_before)
 
         if self.cfg.search_artists_after and not self.ctx.dry_run:
             self.lidarr_artist_search()
+
+    @staticmethod
+    def _artist_id(r: dict):
+        return r.get("artistId") or (r.get("artist") or {}).get("id")
+
+    def _process(self, album_id: int, prefix: str) -> None:
+        self.done.add(album_id)
+        try:
+            self.process_album(album_id, prefix)
+        except FatalRunError:
+            raise
+        except Exception as e:
+            self.stats.inc("errors")
+            log.error("%s album %s failed: %s", prefix, album_id, e)
+            log.debug("details", exc_info=True)
+
+    def priority_pass(self, artist_ids: set[int]) -> None:
+        """Missing albums (monitored, no files yet) of priority artists, newest first.
+
+        Cutoff upgrades of these artists are handled in the normal pass.
+        """
+        monitored = {a["id"] for a in self.lidarr.artists() if a.get("monitored")}
+        albums = []
+        for aid in sorted(artist_ids & monitored):
+            for alb in self.lidarr.artist_albums(aid):
+                stats = alb.get("statistics") or {}
+                if alb.get("monitored") and not stats.get("trackFileCount") and alb["id"] not in self.notfound:
+                    albums.append(alb)
+        albums.sort(key=lambda a: a.get("releaseDate") or "", reverse=True)
+        log.info("Priority: %d missing albums from %d tagged artists", len(albums), len(artist_ids))
+        for n, alb in enumerate(albums, 1):
+            self._process(alb["id"], f"[priority {n}/{len(albums)}]")
 
     def process_album(self, album_id: int, prefix: str) -> None:
         album = self.lidarr.album(album_id)

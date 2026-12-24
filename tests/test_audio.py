@@ -49,9 +49,16 @@ class FakeLidarr:
     def artists(self): return self._artists
     def command(self, name, **kw): self.commands.append((name, kw))
 
-    def wanted(self, kind, *a):
-        return [{"id": i, "artistId": a.get("artistId", 1)} for i, a in self.albums.items()
+    def wanted_pages(self, kind, *a, page_size=2):
+        recs = [{"id": i, "artistId": a.get("artistId", 1)} for i, a in self.albums.items()
                 if a.get("kind", "missing") == kind]
+        for off in range(0, max(len(recs), 1), page_size):
+            yield recs[off:off + page_size], off, len(recs)
+
+    def artist_albums(self, artist_id):
+        return [{"id": i, "monitored": True, "releaseDate": a["releaseDate"],
+                 "statistics": {"trackFileCount": 0 if a.get("kind", "missing") == "missing" else 5}}
+                for i, a in self.albums.items() if a.get("artistId", 1) == artist_id]
 
 
 class FakeDeezer:
@@ -247,10 +254,38 @@ def _albums(spec):
 
 def test_priority_tag_moves_artists_to_top(make_run):
     albums = _albums([(1, 10, "missing"), (2, 20, "missing"), (3, 10, "cutoff"), (4, 20, "cutoff")])
-    artists = [{"id": 10, "tags": []}, {"id": 20, "tags": [7]}]
+    artists = [{"id": 10, "tags": [], "monitored": True}, {"id": 20, "tags": [7], "monitored": True}]
     run = make_run(albums, FakeDeezer(), artists=artists, tags={"lidarrmix-priority": 7})
     run.run()
-    assert run.ctx.lidarr.processed == [2, 4, 1, 3]
+    # priority missing first, then the normal pass (priority cutoff keeps its normal place)
+    assert run.ctx.lidarr.processed == [2, 1, 3, 4]
+
+
+def test_priority_skips_unmonitored_artist_and_notfound(make_run):
+    albums = _albums([(1, 20, "missing"), (2, 20, "missing"), (3, 30, "missing")])
+    artists = [{"id": 20, "tags": [7], "monitored": True}, {"id": 30, "tags": [7], "monitored": False}]
+    run = make_run(albums, FakeDeezer(), artists=artists, tags={"lidarrmix-priority": 7})
+    run.db.mark_notfound(1, "a", "b")
+    run.run()
+    assert run.ctx.lidarr.processed[0] == 2      # priority pass: only album 2
+    assert 1 not in run.ctx.lidarr.processed     # not found recently
+    assert run.ctx.lidarr.processed.count(2) == 1  # not searched twice
+
+
+def test_pages_processed_as_they_arrive(make_run):
+    albums = _albums([(i, 10, "missing") for i in range(1, 6)])
+    run = make_run(albums, FakeDeezer())
+    fetched = []
+    orig = run.lidarr.wanted_pages
+
+    def spy(*a, **kw):
+        for page in orig(*a, **kw):
+            fetched.append((len(run.ctx.lidarr.processed), [r["id"] for r in page[0]]))
+            yield page
+    run.lidarr.wanted_pages = spy
+    run.run()
+    # page 2 is only requested after page 1 was searched
+    assert fetched[:2] == [(0, [1, 2]), (2, [3, 4])]
 
 
 def test_only_tag_limits_search(make_run):
