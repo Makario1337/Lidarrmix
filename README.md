@@ -72,7 +72,7 @@ Audio can use two Lidarr tags. Both are created in Lidarr automatically, so you 
 * `audioPriorityTag="lidarrmix-priority"`: missing albums of these artists are searched first, then everything else.
 * `audioOnlyTag="lidarrmix-only"` (empty by default): if set, **only** artists with this tag are searched and all other artists are ignored. Their missing albums are read directly from Lidarr, so the whole wanted list is not loaded, and the `[missing n/total]` counter in the log counts only these albums.
 
-Singles and EPs may differ from MusicBrainz by `singleTrackTolerance` tracks (default 1, `0` = exact), because stores often add or drop a B-side. Albums always need a matching track count.
+Singles and EPs may differ from MusicBrainz by `singleTrackTolerance` tracks (default `0` = exact), because stores often add or drop a B-side. Albums always need a matching track count. **Note:** Lidarr never imports a release with a different track count automatically ("Has missing tracks" / "Has unmatched tracks"), so with a value above 0 these downloads stay in the import folder and must be imported manually in Lidarr.
 
 Failed Deezer downloads are tried again after `retryFailedDownloads` days (default 180, `0` = never). Albums that were not found are retried after `retryNotFound` days.
 

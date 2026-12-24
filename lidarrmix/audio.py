@@ -110,7 +110,7 @@ class AudioSettings:
                 "addDeezerTopArtists", "addDeezerTopAlbumArtists", "addDeezerTopTrackArtists",
                 "addRelatedArtists")),
             retry_failed=max(s.int("retryFailedDownloads", 180), 0),
-            single_track_tolerance=max(s.int("singleTrackTolerance", 1), 0),
+            single_track_tolerance=max(s.int("singleTrackTolerance", 0), 0),
             only_tag=s.str("audioOnlyTag").strip(),
             priority_tag=s.str("audioPriorityTag", "lidarrmix-priority").strip(),
         )

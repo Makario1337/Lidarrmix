@@ -395,14 +395,14 @@ def _single_run(make_run, tol=None):
     return make_run([a], dz, **conf)
 
 
-def test_single_with_one_track_less_matches_by_default(make_run):
-    run = _single_run(make_run)
+def test_single_with_one_track_less_matches_with_tolerance(make_run):
+    run = _single_run(make_run, "1")
     run.run()
     assert run.stats.counts["dry_run_matches"] == 1
 
 
-def test_single_tolerance_zero_requires_exact_count(make_run):
-    run = _single_run(make_run, "0")
+def test_single_requires_exact_count_by_default(make_run):
+    run = _single_run(make_run)
     run.run()
     assert run.stats.counts["not_found"] == 1
 
