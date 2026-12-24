@@ -58,6 +58,7 @@ class AudioSettings:
     test_album_id: str
     search_artists_after: bool
     retry_failed: int                 # days, 0 = never retry failed downloads
+    single_track_tolerance: int       # +- tracks allowed for singles and EPs
     only_tag: str                     # Lidarr tag label: only these artists are searched
     priority_tag: str                 # Lidarr tag label: these artists are searched first
 
@@ -109,6 +110,7 @@ class AudioSettings:
                 "addDeezerTopArtists", "addDeezerTopAlbumArtists", "addDeezerTopTrackArtists",
                 "addRelatedArtists")),
             retry_failed=max(s.int("retryFailedDownloads", 180), 0),
+            single_track_tolerance=max(s.int("singleTrackTolerance", 1), 0),
             only_tag=s.str("audioOnlyTag").strip(),
             priority_tag=s.str("audioPriorityTag", "lidarrmix-priority").strip(),
         )
@@ -123,7 +125,7 @@ class AudioSettings:
                else f"native/{self.audio_bitrate}")
         lyric = {2: "explicit then clean", 1: "explicit" if self.lyric_passes == [True] else "clean"}
         return (f"client={client}, quality={out}, lyrics={lyric[len(self.lyric_passes)]}, "
-                f"matchDistance={self.match_distance}, beets={'%d%%' % self.beets_pct if self.beets else 'off'}, "
+                f"matchDistance={self.match_distance}, singleTrackTolerance={self.single_track_tolerance}, beets={'%d%%' % self.beets_pct if self.beets else 'off'}, "
                 f"replaygain={'on' if self.replaygain else 'off'}, retryNotFound={self.retry_notfound}d, "
                 f"retryFailedDownloads={str(self.retry_failed) + 'd' if self.retry_failed else 'never'}, "
                 f"sort={self.search_sort}, onlyTag={self.only_tag or '-'}, priorityTag={self.priority_tag or '-'}")
@@ -417,6 +419,10 @@ class AudioRun:
             self.report_missing_link(artist_mbid, artist_name)
 
         lo, hi = matching.track_bounds(album)
+        tol = self.cfg.single_track_tolerance
+        if tol and (album.get("albumType") or "").lower() in ("single", "ep") and hi:
+            # stores often differ from MusicBrainz by a B-side or bonus track on singles/EPs
+            lo, hi = max(lo - tol, 1), hi + tol
         album_is_instrumental = matching.is_instrumental(album.get("title") or "")
         titles = matching.release_titles(album, self.cfg.prefer_special)
         search_artist = None if is_va else matching.clean_spaced(artist_name)

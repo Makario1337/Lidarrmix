@@ -384,3 +384,32 @@ def test_partially_imported_album_counts_as_missing(make_run):
     run = make_run(albums, FakeDeezer(), artists=artists, tags={"only-me": 5}, audioOnlyTag="only-me")
     run.run()
     assert sorted(run.ctx.lidarr.processed) == [1, 2]
+
+
+def _single_run(make_run, tol=None):
+    a = album(tracks=(2,))
+    a["albumType"] = "Single"
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": False}]},
+                    albums={6: {"nb_tracks": 1, "explicit_lyrics": False, "release_date": "2026"}})
+    conf = {} if tol is None else {"singleTrackTolerance": tol}
+    return make_run([a], dz, **conf)
+
+
+def test_single_with_one_track_less_matches_by_default(make_run):
+    run = _single_run(make_run)
+    run.run()
+    assert run.stats.counts["dry_run_matches"] == 1
+
+
+def test_single_tolerance_zero_requires_exact_count(make_run):
+    run = _single_run(make_run, "0")
+    run.run()
+    assert run.stats.counts["not_found"] == 1
+
+
+def test_album_type_album_keeps_exact_count(make_run):
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": False}]},
+                    albums={6: {"nb_tracks": 9, "explicit_lyrics": False, "release_date": "2026"}})
+    run = make_run([album(tracks=(10,))], dz)
+    run.run()
+    assert run.stats.counts["not_found"] == 1
