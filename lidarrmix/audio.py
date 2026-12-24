@@ -11,7 +11,9 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -146,27 +148,45 @@ class AudioRun:
         return {**os.environ, "XDG_CONFIG_HOME": str(config.XDG_DIR)}
 
     def run_client(self, cmd: list[str], timeout: float | None) -> tuple[int, list[str]]:
-        """Run a download/processing tool; output goes to the clients log."""
+        """Run a download/processing tool; output goes to the clients log.
+
+        The timeout kills the whole process group, even if the tool hangs silently.
+        """
         clients_log.info("$ %s", " ".join(cmd))
         tail: collections.deque[str] = collections.deque(maxlen=15)
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, text=True, errors="replace", env=self._env())
+                                    stdin=subprocess.DEVNULL, text=True, errors="replace", env=self._env(),
+                                    start_new_session=True)
         except FileNotFoundError:
             raise FatalRunError(f"{cmd[0]} is not installed")
-        deadline = time.monotonic() + timeout if timeout else None
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                clients_log.info("%s", line)
-                tail.append(line)
-            if deadline and time.monotonic() > deadline:
-                proc.kill()
-                tail.append(f"killed after {timeout:.0f}s timeout")
-                self.warn("%s timed out after %ds", cmd[0], timeout)
-                break
-        rc = proc.wait()
+        timed_out = threading.Event()
+
+        def kill() -> None:
+            timed_out.set()
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        timer = threading.Timer(timeout, kill) if timeout else None
+        if timer:
+            timer.daemon = True
+            timer.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    clients_log.info("%s", line)
+                    tail.append(line)
+            rc = proc.wait()
+        finally:
+            if timer:
+                timer.cancel()
+        if timed_out.is_set():
+            tail.append(f"killed after {timeout:.0f}s timeout")
+            self.warn("%s timed out after %ds and was killed", cmd[0], timeout)
         return rc, list(tail)
 
     @staticmethod
@@ -184,29 +204,32 @@ class AudioRun:
         if self.ctx.settings.str("dlClientSource", "deezer").lower() == "both":
             log.warning("dlClientSource=both: Tidal support was removed, using Deezer only")
 
+        if not self.lidarr.root_folders():
+            raise FatalRunError("No root folder configured in Lidarr")
+        if not cfg.arl:
+            log.warning("No arlToken set: using the freyr fallback client (lower reliability)")
+        if self.ctx.dry_run:
+            # don't touch files a running Audio service may be using
+            self.lidarr.wait_idle()
+            return
+
         purged = self.db.purge_notfound(cfg.retry_notfound)
         if purged:
             log.info("%d not-found albums are older than %d days and will be retried", purged, cfg.retry_notfound)
         self.db.cache_purge(30 * 86400)
-
-        if not self.lidarr.root_folders():
-            raise FatalRunError("No root folder configured in Lidarr")
 
         # deemix configuration
         deemix_dir = config.XDG_DIR / "deemix"
         deemix_dir.mkdir(parents=True, exist_ok=True)
         if cfg.arl:
             (deemix_dir / ".arl").write_text(cfg.arl)
-        else:
-            log.warning("No arlToken set: using the freyr fallback client (lower reliability)")
         default_cfg = config.EXTENDED_DIR / "deemix_config.json"
         if default_cfg.is_file():
             shutil.copyfile(default_cfg, deemix_dir / "config.json")
 
         cfg.import_path.mkdir(parents=True, exist_ok=True)
         self._clear(cfg.incomplete)
-        if not self.ctx.dry_run:
-            self.lidarr.ensure_download_client(str(cfg.import_path))
+        self.lidarr.ensure_download_client(str(cfg.import_path))
         self.lidarr.wait_idle()
 
     # ---- main flow ----------------------------------------------------------
@@ -214,7 +237,8 @@ class AudioRun:
         self.setup()
         sort_key, direction = (("albumType", "ascending") if self.cfg.search_sort == "album"
                                else ("releaseDate", "descending"))
-        notfound = self.db.notfound_ids()
+        # dry run: ignore expired not-found entries without deleting them
+        notfound = self.db.notfound_ids(self.cfg.retry_notfound if self.ctx.dry_run else None)
         for kind in ("missing", "cutoff"):
             records = list(self.lidarr.wanted(kind, sort_key, direction))
             todo = [r["id"] for r in records if r["id"] not in notfound]
@@ -504,6 +528,9 @@ class AudioRun:
         rc, tail = self.run_client(["beet", "-c", str(self.beets_config()), "-l", str(library), "-d", str(folder),
                                     "import", "-qC", str(folder)], 1800)
         library.unlink(missing_ok=True)
+        if rc != 0:
+            self.warn("beets failed (exit %s): %s (continuing untagged)", rc, " | ".join(tail[-3:]))
+            return
         files = tagging.audio_files(folder)
         if not any(f.stat().st_mtime > started for f in files):
             self.warn("beets could not match the files to a MusicBrainz release (continuing untagged)")

@@ -83,7 +83,9 @@ def _arr_app(settings: Settings, log: logging.Logger) -> config.ArrApp:
 
 def main(service: Service, argv: list[str] | None = None) -> None:
     args = parse_args(service, argv)
-    log = logsetup.setup(service.name, args.log_level or "INFO")
+    # a dry run gets its own log file so it never interferes with the running service
+    log_name = service.name + ("-dryrun" if args.dry_run else "")
+    log = logsetup.setup(log_name, args.log_level or "INFO")
     db = DB()
     first = True
     while True:
@@ -106,7 +108,7 @@ def main(service: Service, argv: list[str] | None = None) -> None:
             lidarr.wait_ready()
 
         ctx = Context(service.name, settings, lidarr, db, log, dry_run=args.dry_run)
-        run_id = db.run_start(service.name)
+        run_id = db.run_start(log_name)
         status = "ok"
         log.info("Run started%s", " (DRY RUN - nothing will be changed)" if args.dry_run else "")
         try:

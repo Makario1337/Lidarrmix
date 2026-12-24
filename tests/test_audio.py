@@ -196,3 +196,29 @@ def test_invalid_settings(make_run, conf, msg):
 def test_alac_does_not_need_bitrate(make_run):
     run = make_run([album()], FakeDeezer(), audioFormat="alac", audioBitrate="lossless")
     assert run.cfg.deemix_quality == "flac"
+
+
+def test_client_timeout_kills_silent_hang(make_run):
+    import time
+    run = make_run([album()], FakeDeezer())
+    t = time.monotonic()
+    rc, tail = run.run_client(["sh", "-c", "sleep 30; echo never"], 1)
+    assert time.monotonic() - t < 5
+    assert rc != 0 and "timeout" in tail[-1]
+
+
+def test_client_output_captured(make_run):
+    run = make_run([album()], FakeDeezer())
+    rc, tail = run.run_client(["sh", "-c", "echo one; echo two; exit 3"], 10)
+    assert rc == 3 and tail == ["one", "two"]
+
+
+def test_dry_run_leaves_running_download_alone(make_run):
+    run = make_run([album()], FakeDeezer(), dry_run=True)
+    run.cfg.incomplete.mkdir(parents=True)
+    (run.cfg.incomplete / "in-progress.flac").write_bytes(b"x")
+    run.db.mark_notfound(99, "a", "b")
+    run.db.execute("UPDATE notfound SET ts = 0")
+    run.run()
+    assert (run.cfg.incomplete / "in-progress.flac").exists()
+    assert run.db.notfound_ids() == {99}  # expired entry not purged in dry run

@@ -78,6 +78,8 @@ Search without downloading anything:
 docker exec -it lidarr s6-setuidgid abc lidarrmix-audio --once --dry-run --log-level DEBUG
 ```
 
+A dry run leaves downloads, history and Lidarr untouched, so it is safe while the service is running. Its log is `/config/logs/Audio-dryrun.log`.
+
 The run history is in the database:
 
 ```sh

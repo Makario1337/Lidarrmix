@@ -116,8 +116,11 @@ class DB:
                             (source,)).rowcount
 
     # ---- not found --------------------------------------------------------
-    def notfound_ids(self) -> set[int]:
-        return {r[0] for r in self.execute("SELECT lidarr_album_id FROM notfound")}
+    def notfound_ids(self, newer_than_days: float | None = None) -> set[int]:
+        if newer_than_days is None:
+            return {r[0] for r in self.execute("SELECT lidarr_album_id FROM notfound")}
+        cutoff = int(time.time() - newer_than_days * 86400)
+        return {r[0] for r in self.execute("SELECT lidarr_album_id FROM notfound WHERE ts >= ?", (cutoff,))}
 
     def mark_notfound(self, album_id: int, artist_mbid: str, album_mbid: str) -> None:
         self.execute("INSERT OR REPLACE INTO notfound VALUES (?,?,?,?)",
