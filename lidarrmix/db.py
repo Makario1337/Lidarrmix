@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS download_history (
@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS notfound (
     ts              INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS notfound_ts ON notfound(ts);
+CREATE TABLE IF NOT EXISTS handed_off (     -- albums sent to Lidarr for import
+    lidarr_album_id INTEGER PRIMARY KEY,
+    source_album_id TEXT NOT NULL,
+    ts              INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mb_matched (
     release_group_id TEXT PRIMARY KEY,
     ts               INTEGER NOT NULL
@@ -144,6 +149,18 @@ class DB:
 
     def clear_notfound(self) -> int:
         return self.execute("DELETE FROM notfound").rowcount
+
+    def mark_handed_off(self, album_id: int, source_album_id: str | int) -> None:
+        self.execute("INSERT OR REPLACE INTO handed_off VALUES (?,?,?)",
+                     (album_id, str(source_album_id), int(time.time())))
+
+    def handed_off_ids(self, newer_than_days: float) -> set[int]:
+        cutoff = int(time.time() - newer_than_days * 86400)
+        return {r[0] for r in self.execute("SELECT lidarr_album_id FROM handed_off WHERE ts >= ?", (cutoff,))}
+
+    def purge_handed_off(self, older_than_days: float) -> int:
+        cutoff = int(time.time() - older_than_days * 86400)
+        return self.execute("DELETE FROM handed_off WHERE ts < ?", (cutoff,)).rowcount
 
     # ---- small flags ------------------------------------------------------
     def mark_mb_matched(self, release_group_id: str) -> None:

@@ -57,7 +57,8 @@ class FakeLidarr:
 
     def artist_albums(self, artist_id):
         return [{"id": i, "monitored": True, "releaseDate": a["releaseDate"],
-                 "statistics": {"trackFileCount": 0 if a.get("kind", "missing") == "missing" else 5}}
+                 "statistics": {"trackFileCount": a.get("files", 0 if a.get("kind", "missing") == "missing" else 10),
+                                "totalTrackCount": 10}}
                 for i, a in self.albums.items() if a.get("artistId", 1) == artist_id]
 
 
@@ -289,12 +290,48 @@ def test_pages_processed_as_they_arrive(make_run):
 
 
 def test_only_tag_limits_search(make_run):
-    albums = _albums([(1, 10, "missing"), (2, 20, "missing"), (3, 20, "cutoff")])
-    artists = [{"id": 10, "tags": []}, {"id": 20, "tags": [5]}]
+    albums = _albums([(1, 10, "cutoff"), (2, 20, "missing"), (3, 20, "cutoff")])
+    artists = [{"id": 10, "tags": [], "monitored": True}, {"id": 20, "tags": [5], "monitored": True}]
     run = make_run(albums, FakeDeezer(), artists=artists, tags={"only-me": 5}, audioOnlyTag="only-me")
+    prefixes = []
+    orig = run.process_album
+    run.process_album = lambda aid, prefix: prefixes.append(prefix) or orig(aid, prefix)
     run.run()
     assert run.ctx.lidarr.processed == [2, 3]
-    assert run.stats.counts["skipped_untagged"] == 1
+    # counters show only the tagged artists' albums, not the whole wanted list
+    assert prefixes == ["[missing 1/1]", "[cutoff 1/1]"]
+    assert run.stats.counts["skipped_untagged"] == 1  # untagged cutoff album 1
+
+
+def test_only_tag_counter_excludes_skipped(make_run):
+    albums = _albums([(1, 20, "missing"), (2, 20, "missing"), (3, 20, "missing")])
+    artists = [{"id": 20, "tags": [5], "monitored": True}]
+    run = make_run(albums, FakeDeezer(), artists=artists, tags={"only-me": 5}, audioOnlyTag="only-me")
+    run.db.mark_notfound(2, "", "")
+    prefixes = []
+    orig = run.process_album
+    run.process_album = lambda aid, prefix: prefixes.append(prefix) or orig(aid, prefix)
+    run.run()
+    assert prefixes == ["[missing 1/2]", "[missing 2/2]"]
+
+
+def test_album_not_downloaded_again_when_lidarr_did_not_import(make_run, monkeypatch):
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": True},
+                                          {"id": 7, "title": "The Album", "explicit_lyrics": False}]},
+                    albums={6: {"nb_tracks": 10, "explicit_lyrics": True, "release_date": "2021"},
+                            7: {"nb_tracks": 10, "explicit_lyrics": False, "release_date": "2021"}})
+    run = make_run([album()], dz, dry_run=False)
+    calls = []
+    monkeypatch.setattr(run, "download", lambda dz_id, *a: calls.append(dz_id) or
+                        run.db.mark_handed_off(run.album["id"], dz_id) or True)
+    run.run()
+    assert calls == ["6"]
+    # restart: the album is still wanted (Lidarr refused the import) -> no other edition downloaded
+    run2 = make_run([album()], dz, dry_run=False)
+    monkeypatch.setattr(run2, "download", lambda dz_id, *a: calls.append(dz_id) or True)
+    run2.run()
+    assert calls == ["6"]
+    assert run2.stats.counts["skipped_not_imported"] == 1
 
 
 def test_only_tag_without_tagged_artists_searches_nothing(make_run):
@@ -337,3 +374,13 @@ def test_failed_downloads_never_retried_with_zero(make_run, monkeypatch):
     monkeypatch.setattr(run, "fetch", lambda i: calls.append(i) or (1, []))
     run.run()
     assert calls == []
+
+
+def test_partially_imported_album_counts_as_missing(make_run):
+    albums = _albums([(1, 20, "missing"), (2, 20, "missing"), (3, 20, "missing")])
+    albums[1]["files"] = 4   # partially imported: still on Lidarr's missing list
+    albums[2]["files"] = 10  # complete
+    artists = [{"id": 20, "tags": [5], "monitored": True}]
+    run = make_run(albums, FakeDeezer(), artists=artists, tags={"only-me": 5}, audioOnlyTag="only-me")
+    run.run()
+    assert sorted(run.ctx.lidarr.processed) == [1, 2]

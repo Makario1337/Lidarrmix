@@ -220,6 +220,10 @@ class AudioRun:
             self.lidarr.wait_idle()
             return
 
+        n = self.db.purge_handed_off(cfg.retry_notfound)
+        if n:
+            log.info("%d downloads Lidarr did not import are older than %d days and may be searched again",
+                     n, cfg.retry_notfound)
         purged = self.db.purge_notfound(cfg.retry_notfound)
         if purged:
             log.info("%d not-found albums are older than %d days and will be retried", purged, cfg.retry_notfound)
@@ -271,40 +275,102 @@ class AudioRun:
 
     def run(self) -> None:
         self.setup()
-        sort_key, direction = (("albumType", "ascending") if self.cfg.search_sort == "album"
-                               else ("releaseDate", "descending"))
-        # dry run: ignore expired not-found entries without deleting them
+        if self.cfg.search_sort == "album":
+            sort_key, direction = "albumType", "ascending"
+        else:
+            sort_key, direction = "releaseDate", "descending"
+        # dry run: ignore expired entries without deleting them
         self.notfound = self.db.notfound_ids(self.cfg.retry_notfound if self.ctx.dry_run else None)
+        self.handed_off = self.db.handed_off_ids(self.cfg.retry_notfound)
         self.done: set[int] = set()
         only, prio = self.resolve_tags()
 
         # 1) priority artists: read their albums directly, no need to load the whole wanted list first
         if prio:
-            self.priority_pass(prio if only is None else prio & only)
+            self.artist_pass("priority", prio if only is None else prio & only)
 
-        # 2) everything else, page by page: searching starts after the first page
-        for kind in ("missing", "cutoff"):
-            searched_before = self.stats.counts["searched"]
-            for records, offset, total in self.lidarr.wanted_pages(kind, sort_key, direction):
-                if offset == 0:
-                    self.stats.inc("wanted", total)
-                    log.info("%s: %d albums wanted (Lidarr sort: %s)", kind.capitalize(), total, self.cfg.search_sort)
-                for i, r in enumerate(records, offset + 1):
-                    aid = r["id"]
-                    if aid in self.done:
-                        continue
-                    if only is not None and self._artist_id(r) not in only:
-                        self.stats.inc("skipped_untagged")
-                        continue
-                    if aid in self.notfound:
-                        self.stats.inc("skipped_notfound")
-                        continue
-                    self._process(aid, f"[{kind} {i}/{total}]")
-            log.info("%s: done, %d albums searched", kind.capitalize(),
-                     self.stats.counts["searched"] - searched_before)
+        if only is None:
+            # 2) everything else, page by page: searching starts after the first page
+            for kind in ("missing", "cutoff"):
+                self.wanted_pass(kind, sort_key, direction)
+        else:
+            # 2) only tagged artists: their missing albums come straight from their album lists
+            #    (no need to page through the whole wanted list), cutoff unmet is filtered by artist
+            self.artist_pass("missing", only)
+            self.wanted_pass("cutoff", sort_key, direction, only)
 
         if self.cfg.search_artists_after and not self.ctx.dry_run:
             self.lidarr_artist_search()
+
+    def _skip(self, album_id: int) -> bool:
+        """Albums already handled: searched this run, recently not found, or handed to Lidarr."""
+        if album_id in self.done:
+            return True
+        if album_id in self.notfound:
+            self.stats.inc("skipped_notfound")
+            return True
+        if album_id in self.handed_off:
+            # downloaded before but Lidarr did not import it (e.g. not an upgrade): don't download again
+            self.stats.inc("skipped_not_imported")
+            return True
+        return False
+
+    def wanted_pass(self, kind: str, sort_key: str, direction: str, only: set[int] | None = None) -> None:
+        searched_before = self.stats.counts["searched"]
+        if only is None:
+            for records, offset, total in self.lidarr.wanted_pages(kind, sort_key, direction):
+                if offset == 0:
+                    self.stats.inc("wanted", total)
+                    log.info("%s: %d albums wanted (Lidarr sort: %s)", kind.capitalize(), total,
+                             self.cfg.search_sort)
+                for i, r in enumerate(records, offset + 1):
+                    if not self._skip(r["id"]):
+                        self._process(r["id"], f"[{kind} {i}/{total}]")
+        else:
+            # collect the tagged artists' albums first, so the counter shows only those
+            ids, total = [], 0
+            for records, _, total in self.lidarr.wanted_pages(kind, sort_key, direction):
+                for r in records:
+                    if self._artist_id(r) in only:
+                        ids.append(r["id"])
+                    else:
+                        self.stats.inc("skipped_untagged")
+            self.stats.inc("wanted", len(ids))
+            log.info("%s: %d of %d wanted albums are from tagged artists", kind.capitalize(), len(ids), total)
+            self._process_list(kind, ids)
+        log.info("%s: done, %d albums searched", kind.capitalize(),
+                 self.stats.counts["searched"] - searched_before)
+
+    def artist_pass(self, kind: str, artist_ids: set[int]) -> None:
+        """Missing albums (monitored, released, tracks without files) of the given artists, read per artist."""
+        searched_before = self.stats.counts["searched"]
+        monitored = {a["id"] for a in self.lidarr.artists() if a.get("monitored")}
+        today = dt.date.today().isoformat()
+        albums = []
+        for aid in sorted(artist_ids & monitored):
+            for alb in self.lidarr.artist_albums(aid):
+                # same rule as Lidarr's Wanted -> Missing: a track of the monitored release has no file
+                stats = alb.get("statistics") or {}
+                total = stats.get("totalTrackCount") or 0
+                if (alb.get("monitored") and (stats.get("trackFileCount") or 0) < total
+                        and (alb.get("releaseDate") or "")[:10] <= today):
+                    albums.append(alb)
+        if self.cfg.search_sort == "album":
+            albums.sort(key=lambda a: (a.get("albumType") or "", a.get("title") or ""))
+        else:
+            albums.sort(key=lambda a: a.get("releaseDate") or "", reverse=True)
+        if kind != "priority":
+            self.stats.inc("wanted", len(albums))
+        log.info("%s: %d missing albums from %d tagged artists", kind.capitalize(), len(albums), len(artist_ids))
+        self._process_list(kind, [a["id"] for a in albums])
+        log.info("%s: done, %d albums searched", kind.capitalize(),
+                 self.stats.counts["searched"] - searched_before)
+
+    def _process_list(self, kind: str, ids: list[int]) -> None:
+        # count only what will actually be searched, so the counter shows the real remaining work
+        todo = [aid for aid in ids if not self._skip(aid)]
+        for n, aid in enumerate(todo, 1):
+            self._process(aid, f"[{kind} {n}/{len(todo)}]")
 
     @staticmethod
     def _artist_id(r: dict):
@@ -320,23 +386,6 @@ class AudioRun:
             self.stats.inc("errors")
             log.error("%s album %s failed: %s", prefix, album_id, e)
             log.debug("details", exc_info=True)
-
-    def priority_pass(self, artist_ids: set[int]) -> None:
-        """Missing albums (monitored, no files yet) of priority artists, newest first.
-
-        Cutoff upgrades of these artists are handled in the normal pass.
-        """
-        monitored = {a["id"] for a in self.lidarr.artists() if a.get("monitored")}
-        albums = []
-        for aid in sorted(artist_ids & monitored):
-            for alb in self.lidarr.artist_albums(aid):
-                stats = alb.get("statistics") or {}
-                if alb.get("monitored") and not stats.get("trackFileCount") and alb["id"] not in self.notfound:
-                    albums.append(alb)
-        albums.sort(key=lambda a: a.get("releaseDate") or "", reverse=True)
-        log.info("Priority: %d missing albums from %d tagged artists", len(albums), len(artist_ids))
-        for n, alb in enumerate(albums, 1):
-            self._process(alb["id"], f"[priority {n}/{len(albums)}]")
 
     def process_album(self, album_id: int, prefix: str) -> None:
         album = self.lidarr.album(album_id)
@@ -516,6 +565,8 @@ class AudioRun:
         for f in inc.iterdir():
             shutil.move(str(f), target / f.name)
         self.lidarr.command("DownloadedAlbumsScan", path=str(target))
+        # if Lidarr refuses the import (e.g. not an upgrade) the album stays wanted: don't fetch it again
+        self.db.mark_handed_off(self.album["id"], dz_id)
         self.info("downloaded, sent to Lidarr for import: %s", target)
         self.stats.inc("imported")
         self.lidarr.wait_idle()
@@ -681,7 +732,7 @@ SERVICE = Service(
     disabled_hint='Set enableAudio="true"',
     interval_key="audioScriptInterval",
     default_interval="15m",
-    summary_order=["wanted", "skipped_untagged", "skipped_notfound", "unreleased", "searched", "imported", "dry_run_matches",
+    summary_order=["wanted", "skipped_untagged", "skipped_notfound", "skipped_not_imported", "unreleased", "searched", "imported", "dry_run_matches",
                    "failed", "not_found", "errors", "lidarr_artist_searches"],
 )
 
