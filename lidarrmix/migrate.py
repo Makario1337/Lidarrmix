@@ -66,6 +66,12 @@ def _old_files() -> list[Path]:
 OLD_LOG_RE = re.compile(r"^[A-Za-z]+-\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_(AM|PM)\.txt$")
 
 
+# .log files written by the first lidarrmix release (now .txt)
+SERVICES = "Audio|AutoConfig|AutoArtistAdder|QueueCleaner|UnmappedFilesCleaner|ARLChecker|Migrate|" \
+           "MediaServerNotify|LyricExtractor|ArtworkExtractor|BeetsTagger"
+OLD_LIDARRMIX_LOG_RE = re.compile(rf"^({SERVICES})(-clients|-dryrun)?\.log(\.\d+)?$")
+
+
 def _scan(folder: Path):
     with os.scandir(folder) as it:
         for e in it:
@@ -114,7 +120,8 @@ def run(db: DB, dry_run: bool = False) -> dict[str, int]:
                 f.unlink(missing_ok=True)
 
     if config.LOG_DIR.is_dir():
-        old_logs = [p for p in config.LOG_DIR.iterdir() if OLD_LOG_RE.match(p.name)]
+        old_logs = [p for p in config.LOG_DIR.iterdir()
+                    if OLD_LOG_RE.match(p.name) or OLD_LIDARRMIX_LOG_RE.match(p.name)]
         if old_logs:
             log.info("Deleting %d old per-run log files", len(old_logs))
             if not dry_run:

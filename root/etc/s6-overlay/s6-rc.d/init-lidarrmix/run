@@ -26,7 +26,7 @@ done
 if [[ -z ${LSIO_NON_ROOT_USER:-} ]]; then
     lsiown abc:abc /config/extended.conf
     lsiown -R abc:abc /config/extended /config/logs /config/xdg
-    HOME=/config s6-setuidgid abc /opt/lidarrmix/bin/lidarrmix-migrate || echo "[lidarrmix] migration failed, see /config/logs/Migrate.log"
+    HOME=/config s6-setuidgid abc /opt/lidarrmix/bin/lidarrmix-migrate || echo "[lidarrmix] migration failed, see /config/logs/Migrate.txt"
 else
-    HOME=/config /opt/lidarrmix/bin/lidarrmix-migrate || echo "[lidarrmix] migration failed, see /config/logs/Migrate.log"
+    HOME=/config /opt/lidarrmix/bin/lidarrmix-migrate || echo "[lidarrmix] migration failed, see /config/logs/Migrate.txt"
 fi

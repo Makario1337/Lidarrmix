@@ -8,7 +8,7 @@ What changed compared to arr-scripts:
 
 * **Faster container start.** Everything is installed in the image, so nothing is downloaded or installed when the container starts.
 * **No more loose cache files.** State is kept in one SQLite file, `/config/extended/lidarrmix.db`. It replaces the thousands of flag and cache files under `/config/extended/logs` and `/config/extended/cache`. Existing files are imported once and then deleted.
-* **Readable logs.** Each service has one rotating log, `/config/logs/<Service>.log`, with log levels and a summary line per run. Download-client output goes to `<Service>-clients.log`.
+* **Readable logs.** Each service has one rotating log, `/config/logs/<Service>.txt`, with log levels and a summary line per run. Download-client output goes to `<Service>-clients.txt`. All of them can be opened in Lidarr under System → Logs → Files.
 * **Removed:** Tidal, the Video and TidalVideoDownloader scripts, and SMA.
 
 ## Install
@@ -63,7 +63,7 @@ Lidarr custom scripts (Settings > Connect), added automatically by AutoConfig, a
 
 ```sh
 docker logs -f lidarr                       # all services
-tail -f /config/logs/Audio.log              # one service
+tail -f /config/logs/Audio.txt              # one service
 ```
 
 Every run ends with a summary like:
@@ -78,7 +78,7 @@ Search without downloading anything:
 docker exec -it lidarr s6-setuidgid abc lidarrmix-audio --once --dry-run --log-level DEBUG
 ```
 
-A dry run leaves downloads, history and Lidarr untouched, so it is safe while the service is running. Its log is `/config/logs/Audio-dryrun.log`.
+A dry run leaves downloads, history and Lidarr untouched, so it is safe while the service is running. Its log is `/config/logs/Audio-dryrun.txt`.
 
 The run history is in the database:
 

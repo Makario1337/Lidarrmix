@@ -163,3 +163,26 @@ def test_arl_replace_value_keeps_comments(tmp_path, monkeypatch):
     assert 'arlToken="abc123"                # OPTIONAL comment\n' in text
     assert 'telegramBotEnable="false" # Enable' in text
     assert parse_conf_text(text)["arlToken"] == "abc123"
+
+
+def test_log_files_are_txt_and_rotate_as_txt(tmp_path, monkeypatch):
+    import logging
+    from lidarrmix import log as logsetup
+    monkeypatch.setattr(config, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(logsetup, "MAX_BYTES", 200)
+    lg = logsetup.setup("Audio", to_stdout=False)
+    for i in range(20):
+        lg.info("line %d %s", i, "x" * 40)
+    names = sorted(p.name for p in tmp_path.iterdir())
+    assert "Audio.txt" in names and "Audio.1.txt" in names and "Audio-clients.txt" in names
+    assert not any(n.endswith(".log") or ".txt." in n for n in names)
+    logging.getLogger().handlers.clear()
+
+
+def test_migrate_removes_first_release_log_files(old_tree):
+    root, ext, _ = old_tree
+    for n in ("Audio.log", "Audio.log.1", "Audio-clients.log", "lidarr.txt", "other.log"):
+        (root / "logs" / n).touch()
+    migrate.run(DB(ext / "lidarrmix.db"))
+    assert sorted(p.name for p in (root / "logs").iterdir()) == ["deezer-artist-id-not-found.txt", "lidarr.txt",
+                                                                  "other.log"]

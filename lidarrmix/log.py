@@ -1,7 +1,8 @@
 """Logging: one rotating file per service + stdout (docker logs).
 
 Format:  2026-12-24 10:00:00 INFO  Audio   | [3/812] Artist - Album :: Downloaded 12 tracks
-Download-client output goes to <Service>-clients.log so it doesn't drown the main log.
+Download-client output goes to <Service>-clients.txt so it doesn't drown the main log.
+Files end in .txt so Lidarr can show them under System -> Logs -> Files.
 """
 from __future__ import annotations
 
@@ -19,6 +20,18 @@ MAX_BYTES = 5 * 1024 * 1024
 BACKUPS = 3
 
 
+def _rotating(path, backups: int) -> RotatingFileHandler:
+    """Rotating handler whose backups stay *.txt (Audio.1.txt), viewable in Lidarr's UI."""
+    h = RotatingFileHandler(path, maxBytes=MAX_BYTES, backupCount=backups, encoding="utf-8")
+
+    def namer(name: str) -> str:  # 'Audio.txt.1' -> 'Audio.1.txt'
+        base, _, n = name.rpartition(".")
+        return f"{base[:-4]}.{n}.txt" if base.endswith(".txt") and n.isdigit() else name
+
+    h.namer = namer
+    return h
+
+
 def setup(service: str, level: str = "INFO", to_stdout: bool = True) -> logging.Logger:
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     root = logging.getLogger()
@@ -26,8 +39,7 @@ def setup(service: str, level: str = "INFO", to_stdout: bool = True) -> logging.
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
     fmt = logging.Formatter(_FMT, _DATEFMT)
 
-    fh = RotatingFileHandler(config.LOG_DIR / f"{service}.log", maxBytes=MAX_BYTES,
-                             backupCount=BACKUPS, encoding="utf-8")
+    fh = _rotating(config.LOG_DIR / f"{service}.txt", BACKUPS)
     fh.setFormatter(fmt)
     root.addHandler(fh)
     if to_stdout:
@@ -46,8 +58,7 @@ def setup(service: str, level: str = "INFO", to_stdout: bool = True) -> logging.
     clients.handlers.clear()
     clients.propagate = False
     clients.setLevel(logging.DEBUG)
-    ch = RotatingFileHandler(config.LOG_DIR / f"{service}-clients.log", maxBytes=MAX_BYTES,
-                             backupCount=1, encoding="utf-8")
+    ch = _rotating(config.LOG_DIR / f"{service}-clients.txt", 1)
     ch.setFormatter(logging.Formatter("%(asctime)s | %(message)s", _DATEFMT))
     clients.addHandler(ch)
 
