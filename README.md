@@ -4,6 +4,12 @@ Lidarr with automatic Deezer downloads, built as a single Docker image.
 It is a Python rewrite of the `lidarr` scripts from
 [RandomNinjaAtk/arr-scripts](https://github.com/RandomNinjaAtk/arr-scripts).
 
+> [!IMPORTANT]
+> **Disclaimer:** This project is for educational and personal-use purposes only.
+> It does not support or condone piracy. Only download music you have the right to,
+> for example with your own paid Deezer subscription, and follow Deezer's terms of
+> service and the copyright laws of your country. You are responsible for how you use it.
+
 What changed compared to arr-scripts:
 
 * **Faster container start.** Everything is installed in the image, so nothing is downloaded or installed when the container starts.
