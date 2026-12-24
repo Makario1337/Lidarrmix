@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import signal
+import sys
 import logging
 import time
 import traceback
@@ -83,6 +85,8 @@ def _arr_app(settings: Settings, log: logging.Logger) -> config.ArrApp:
 
 def main(service: Service, argv: list[str] | None = None) -> None:
     args = parse_args(service, argv)
+    # turn `docker stop` (SIGTERM) into SystemExit so the current run is recorded as interrupted
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     # a dry run gets its own log file so it never interferes with the running service
     log_name = service.name + ("-dryrun" if args.dry_run else "")
     log = logsetup.setup(log_name, args.log_level or "INFO")
@@ -121,6 +125,10 @@ def main(service: Service, argv: list[str] | None = None) -> None:
             status = "error"
             log.error("Run crashed: %s", e)
             log.debug("%s", traceback.format_exc())
+        except BaseException:  # Ctrl+C or container stop (SIGTERM)
+            db.run_finish(run_id, "interrupted", dict(ctx.stats.counts))
+            log.info("Run interrupted: %s", ctx.stats.summary(service.summary_order))
+            raise
         db.run_finish(run_id, status, dict(ctx.stats.counts))
         log.info("Run %s: %s", status, ctx.stats.summary(service.summary_order))
 

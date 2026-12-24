@@ -186,3 +186,30 @@ def test_migrate_removes_first_release_log_files(old_tree):
     migrate.run(DB(ext / "lidarrmix.db"))
     assert sorted(p.name for p in (root / "logs").iterdir()) == ["deezer-artist-id-not-found.txt", "lidarr.txt",
                                                                   "other.log"]
+
+
+def test_unfinished_runs_marked_interrupted(tmp_path):
+    db = DB(tmp_path / "t.db")
+    first = db.run_start("Audio")
+    other = db.run_start("Audio-dryrun")
+    db.run_start("Audio")
+    rows = dict(db.execute("SELECT id, status FROM runs").fetchall())
+    assert rows[first] == "interrupted" and rows[other] is None
+
+
+def test_runner_records_interrupt(tmp_path, monkeypatch):
+    from lidarrmix import runner
+
+    monkeypatch.setattr(config, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(runner, "DB", lambda: DB(tmp_path / "t.db"))
+    monkeypatch.setattr(runner, "_load_settings", lambda log: Settings({"enableX": "true"}))
+
+    def boom(ctx):
+        ctx.stats.inc("searched", 3)
+        raise KeyboardInterrupt
+
+    svc = runner.Service("X", boom, lambda s: True, "", needs_lidarr=False)
+    with pytest.raises(KeyboardInterrupt):
+        runner.main(svc, ["--once"])
+    row = DB(tmp_path / "t.db").execute("SELECT status, stats, finished FROM runs").fetchone()
+    assert row["status"] == "interrupted" and '"searched": 3' in row["stats"] and row["finished"]

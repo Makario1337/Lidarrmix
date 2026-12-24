@@ -166,6 +166,9 @@ class DB:
 
     # ---- runs / kv --------------------------------------------------------
     def run_start(self, service: str) -> int:
+        # a run that never finished was killed (e.g. container restart)
+        self.execute("UPDATE runs SET status='interrupted' WHERE service=? AND finished IS NULL "
+                     "AND status IS NULL", (service,))
         cur = self.execute("INSERT INTO runs(service, started) VALUES (?,?)", (service, int(time.time())))
         # keep the last 500 runs per service
         self.execute("DELETE FROM runs WHERE service=? AND id NOT IN "
