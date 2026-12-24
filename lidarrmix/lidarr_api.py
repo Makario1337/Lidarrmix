@@ -125,10 +125,12 @@ class Lidarr:
 
     # ---- tags / download client --------------------------------------------
     def tag_id(self, label: str = EXTENDED_TAG, create: bool = True) -> int | None:
+        label = label.strip().lower()  # Lidarr stores tag labels in lowercase
         for t in self.get("/tag") or []:
-            if t.get("label") == label:
+            if (t.get("label") or "").lower() == label:
                 return t["id"]
         if create:
+            log.info("Creating tag '%s' in Lidarr", label)
             return self.post("/tag", {"label": label})["id"]
         return None
 

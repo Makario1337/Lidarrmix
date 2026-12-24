@@ -102,14 +102,26 @@ class DB:
             self.conn.close()
 
     # ---- download history -------------------------------------------------
-    def download_status(self, source: str, album_id: str | int) -> str | None:
-        row = self.execute("SELECT status FROM download_history WHERE source=? AND album_id=?",
+    def download_status(self, source: str, album_id: str | int,
+                        retry_failed_days: float = 0) -> str | None:
+        """'downloaded', 'failed' or None. Failures older than retry_failed_days (>0) count as None."""
+        row = self.execute("SELECT status, ts FROM download_history WHERE source=? AND album_id=?",
                            (source, str(album_id))).fetchone()
-        return row["status"] if row else None
+        if not row:
+            return None
+        if row["status"] == "failed" and retry_failed_days > 0 \
+                and row["ts"] < time.time() - retry_failed_days * 86400:
+            return None
+        return row["status"]
 
     def mark_download(self, source: str, album_id: str | int, status: str) -> None:
         self.execute("INSERT OR REPLACE INTO download_history VALUES (?,?,?,?)",
                      (source, str(album_id), status, int(time.time())))
+
+    def purge_failed_downloads(self, older_than_days: float, source: str = "deezer") -> int:
+        cutoff = int(time.time() - older_than_days * 86400)
+        return self.execute("DELETE FROM download_history WHERE source=? AND status='failed' AND ts < ?",
+                            (source, cutoff)).rowcount
 
     def clear_failed_downloads(self, source: str = "deezer") -> int:
         return self.execute("DELETE FROM download_history WHERE source=? AND status='failed'",

@@ -59,6 +59,15 @@ Lidarr custom scripts (Settings > Connect), added automatically by AutoConfig, a
 * `lidarrmix-artworkextractor` saves the embedded cover as `folder.jpg`.
 * `lidarrmix-beetstagger` re-tags imported FLAC albums with beets.
 
+### Choosing which artists are searched
+
+Audio can use two Lidarr tags. Both are created in Lidarr automatically, so you only need to assign them to artists (Artist → Edit → Tags):
+
+* `audioPriorityTag="lidarrmix-priority"`: albums of these artists are searched first, missing and cutoff, then everything else.
+* `audioOnlyTag="lidarrmix-only"` (empty by default): if set, **only** artists with this tag are searched and all other artists are ignored.
+
+Failed Deezer downloads are tried again after `retryFailedDownloads` days (default 180, `0` = never). Albums that were not found are retried after `retryNotFound` days.
+
 ## Is it working?
 
 ```sh

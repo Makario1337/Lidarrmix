@@ -57,6 +57,9 @@ class AudioSettings:
     fail_threshold: int
     test_album_id: str
     search_artists_after: bool
+    retry_failed: int                 # days, 0 = never retry failed downloads
+    only_tag: str                     # Lidarr tag label: only these artists are searched
+    priority_tag: str                 # Lidarr tag label: these artists are searched first
 
     @classmethod
     def from_settings(cls, s: Settings) -> "AudioSettings":
@@ -105,6 +108,9 @@ class AudioSettings:
             search_artists_after=any(s.bool(k) for k in (
                 "addDeezerTopArtists", "addDeezerTopAlbumArtists", "addDeezerTopTrackArtists",
                 "addRelatedArtists")),
+            retry_failed=max(s.int("retryFailedDownloads", 180), 0),
+            only_tag=s.str("audioOnlyTag").strip(),
+            priority_tag=s.str("audioPriorityTag", "lidarrmix-priority").strip(),
         )
 
     @property
@@ -119,7 +125,8 @@ class AudioSettings:
         return (f"client={client}, quality={out}, lyrics={lyric[len(self.lyric_passes)]}, "
                 f"matchDistance={self.match_distance}, beets={'%d%%' % self.beets_pct if self.beets else 'off'}, "
                 f"replaygain={'on' if self.replaygain else 'off'}, retryNotFound={self.retry_notfound}d, "
-                f"sort={self.search_sort}")
+                f"retryFailedDownloads={str(self.retry_failed) + 'd' if self.retry_failed else 'never'}, "
+                f"sort={self.search_sort}, onlyTag={self.only_tag or '-'}, priorityTag={self.priority_tag or '-'}")
 
 
 # --------------------------------------------------------------------------- run
@@ -216,6 +223,11 @@ class AudioRun:
         purged = self.db.purge_notfound(cfg.retry_notfound)
         if purged:
             log.info("%d not-found albums are older than %d days and will be retried", purged, cfg.retry_notfound)
+        if cfg.retry_failed:
+            n = self.db.purge_failed_downloads(cfg.retry_failed)
+            if n:
+                log.info("%d failed downloads are older than %d days and may be tried again",
+                         n, cfg.retry_failed)
         self.db.cache_purge(30 * 86400)
 
         # deemix configuration
@@ -233,29 +245,72 @@ class AudioRun:
         self.lidarr.wait_idle()
 
     # ---- main flow ----------------------------------------------------------
+    def resolve_tags(self) -> tuple[set[int] | None, set[int]]:
+        """Artist ids for the only/priority tags (tags are created in Lidarr so they can be assigned)."""
+        tag_ids = {}
+        for label in filter(None, (self.cfg.only_tag, self.cfg.priority_tag)):
+            tag_ids[label] = self.lidarr.tag_id(label, create=not self.ctx.dry_run)
+        if not tag_ids:
+            return None, set()
+        artists = self.lidarr.artists()
+
+        def with_tag(label: str) -> set[int]:
+            tid = tag_ids.get(label)
+            return {a["id"] for a in artists if tid is not None and tid in (a.get("tags") or [])}
+
+        only = with_tag(self.cfg.only_tag) if self.cfg.only_tag else None
+        prio = with_tag(self.cfg.priority_tag) if self.cfg.priority_tag else set()
+        if only is not None:
+            log.info("Only searching artists tagged '%s': %d artists", self.cfg.only_tag, len(only))
+            if not only:
+                log.warning("No artist has the tag '%s' - nothing will be searched. Tag artists in Lidarr "
+                            "or clear audioOnlyTag", self.cfg.only_tag)
+        if prio:
+            log.info("%d artists tagged '%s' are searched first", len(prio), self.cfg.priority_tag)
+        return only, prio
+
     def run(self) -> None:
         self.setup()
         sort_key, direction = (("albumType", "ascending") if self.cfg.search_sort == "album"
                                else ("releaseDate", "descending"))
         # dry run: ignore expired not-found entries without deleting them
         notfound = self.db.notfound_ids(self.cfg.retry_notfound if self.ctx.dry_run else None)
+        only, prio = self.resolve_tags()
+
+        def artist_id(r: dict):
+            return r.get("artistId") or (r.get("artist") or {}).get("id")
+
+        queue: list[tuple[str, int, bool]] = []  # (kind, album id, priority)
+        seen: set[int] = set()
         for kind in ("missing", "cutoff"):
             records = list(self.lidarr.wanted(kind, sort_key, direction))
-            todo = [r["id"] for r in records if r["id"] not in notfound]
             self.stats.inc("wanted", len(records))
+            if only is not None:
+                kept = [r for r in records if artist_id(r) in only]
+                self.stats.inc("skipped_untagged", len(records) - len(kept))
+                records = kept
+            todo = [r for r in records if r["id"] not in notfound and r["id"] not in seen]
+            seen.update(r["id"] for r in todo)
             self.stats.inc("skipped_notfound", len(records) - len(todo))
-            log.info("%s: %d albums wanted, %d skipped (not found within the last %d days), %d to search",
-                     kind.capitalize(), len(records), len(records) - len(todo), self.cfg.retry_notfound, len(todo))
-            for n, album_id in enumerate(todo, 1):
-                try:
-                    self.process_album(album_id, f"[{kind} {n}/{len(todo)}]")
-                except FatalRunError:
-                    raise
-                except Exception as e:
-                    self.stats.inc("errors")
-                    log.error("[%s %d/%d] album %s failed: %s", kind, n, len(todo), album_id, e)
-                    log.debug("details", exc_info=True)
-                notfound.add(album_id)  # don't search the same album again as cutoff in this run
+            n_prio = sum(artist_id(r) in prio for r in todo)
+            log.info("%s: %d albums wanted, %d skipped (not found within the last %d days), %d to search%s",
+                     kind.capitalize(), len(records), len(records) - len(todo), self.cfg.retry_notfound, len(todo),
+                     f" ({n_prio} priority)" if n_prio else "")
+            queue += [(kind, r["id"], artist_id(r) in prio) for r in todo]
+
+        # priority artists first (missing before cutoff), otherwise keep Lidarr's sort order
+        queue.sort(key=lambda q: not q[2])
+        total = len(queue)
+        for n, (kind, album_id, is_prio) in enumerate(queue, 1):
+            prefix = f"[{n}/{total} {kind}{' priority' if is_prio else ''}]"
+            try:
+                self.process_album(album_id, prefix)
+            except FatalRunError:
+                raise
+            except Exception as e:
+                self.stats.inc("errors")
+                log.error("%s album %s failed: %s", prefix, album_id, e)
+                log.debug("details", exc_info=True)
 
         if self.cfg.search_artists_after and not self.ctx.dry_run:
             self.lidarr_artist_search()
@@ -377,7 +432,7 @@ class AudioRun:
     # ---- downloading ----------------------------------------------------------
     def download(self, dz_id: str, title: str, year: str, tracks: int) -> bool:
         """Returns True when the album was handed to Lidarr (stops the search)."""
-        status = self.db.download_status(SOURCE, dz_id)
+        status = self.db.download_status(SOURCE, dz_id, self.cfg.retry_failed)
         if status:
             self.debug("Deezer album %s was %s before, skipping", dz_id, status)
             return False
@@ -603,7 +658,7 @@ SERVICE = Service(
     disabled_hint='Set enableAudio="true"',
     interval_key="audioScriptInterval",
     default_interval="15m",
-    summary_order=["wanted", "skipped_notfound", "unreleased", "searched", "imported", "dry_run_matches",
+    summary_order=["wanted", "skipped_untagged", "skipped_notfound", "unreleased", "searched", "imported", "dry_run_matches",
                    "failed", "not_found", "errors", "lidarr_artist_searches"],
 )
 

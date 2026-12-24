@@ -28,19 +28,30 @@ def album(title="The Album", days_old=400, tracks=(10, 12), artist_mbid="mb-arti
 
 
 class FakeLidarr:
-    def __init__(self, albums):
+    def __init__(self, albums, artists=None, tags=None):
         self.albums = {a["id"]: a for a in albums}
         self.commands = []
+        self._artists = artists or []
+        self.tags = dict(tags or {})
+        self.processed = []
 
-    def album(self, i): return self.albums[i]
+    def tag_id(self, label, create=True):
+        if label not in self.tags and create:
+            self.tags[label] = len(self.tags) + 100
+        return self.tags.get(label)
+
+    def album(self, i):
+        self.processed.append(i)
+        return self.albums[i]
     def wait_idle(self): pass
     def root_folders(self): return [{"path": "/music"}]
     def ensure_download_client(self, p): pass
-    def artists(self): return []
+    def artists(self): return self._artists
     def command(self, name, **kw): self.commands.append((name, kw))
 
     def wanted(self, kind, *a):
-        return [{"id": i} for i in self.albums] if kind == "missing" else []
+        return [{"id": i, "artistId": a.get("artistId", 1)} for i, a in self.albums.items()
+                if a.get("kind", "missing") == kind]
 
 
 class FakeDeezer:
@@ -66,11 +77,11 @@ def make_run(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "LOG_DIR", tmp_path / "logs")
     monkeypatch.setattr(config, "XDG_DIR", tmp_path / "xdg")
 
-    def make(albums, deezer, dry_run=True, **conf):
+    def make(albums, deezer, dry_run=True, artists=None, tags=None, **conf):
         base = {"downloadPath": str(tmp_path / "dl"), "importPath": str(tmp_path / "import"),
                 "arlToken": "abc", "audioLyricType": "both", "matchDistance": "3"}
         base.update({k: str(v) for k, v in conf.items()})
-        ctx = Context("Audio", Settings(base), FakeLidarr(albums), DB(tmp_path / "t.db"),
+        ctx = Context("Audio", Settings(base), FakeLidarr(albums, artists, tags), DB(tmp_path / "t.db"),
                       logging.getLogger("t"), dry_run=dry_run, stats=RunStats())
         run = AudioRun(ctx)
         run.deezer = deezer
@@ -222,3 +233,72 @@ def test_dry_run_leaves_running_download_alone(make_run):
     run.run()
     assert (run.cfg.incomplete / "in-progress.flac").exists()
     assert run.db.notfound_ids() == {99}  # expired entry not purged in dry run
+
+
+def _albums(spec):
+    """spec: list of (album id, artist id, kind)"""
+    out = []
+    for aid, artist, kind in spec:
+        a = album(title=f"Album {aid}")
+        a.update(id=aid, artistId=artist, kind=kind)
+        out.append(a)
+    return out
+
+
+def test_priority_tag_moves_artists_to_top(make_run):
+    albums = _albums([(1, 10, "missing"), (2, 20, "missing"), (3, 10, "cutoff"), (4, 20, "cutoff")])
+    artists = [{"id": 10, "tags": []}, {"id": 20, "tags": [7]}]
+    run = make_run(albums, FakeDeezer(), artists=artists, tags={"lidarrmix-priority": 7})
+    run.run()
+    assert run.ctx.lidarr.processed == [2, 4, 1, 3]
+
+
+def test_only_tag_limits_search(make_run):
+    albums = _albums([(1, 10, "missing"), (2, 20, "missing"), (3, 20, "cutoff")])
+    artists = [{"id": 10, "tags": []}, {"id": 20, "tags": [5]}]
+    run = make_run(albums, FakeDeezer(), artists=artists, tags={"only-me": 5}, audioOnlyTag="only-me")
+    run.run()
+    assert run.ctx.lidarr.processed == [2, 3]
+    assert run.stats.counts["skipped_untagged"] == 1
+
+
+def test_only_tag_without_tagged_artists_searches_nothing(make_run):
+    run = make_run(_albums([(1, 10, "missing")]), FakeDeezer(), artists=[{"id": 10, "tags": []}],
+                   audioOnlyTag="only-me", dry_run=False)
+    run.run()
+    assert run.ctx.lidarr.processed == []
+    assert "only-me" in run.ctx.lidarr.tags  # created so the user can assign it
+
+
+def test_tags_not_created_in_dry_run(make_run):
+    run = make_run(_albums([(1, 10, "missing")]), FakeDeezer(), audioOnlyTag="only-me", dry_run=True)
+    run.run()
+    assert run.ctx.lidarr.tags == {}
+
+
+def test_failed_downloads_retried_after_days(make_run, monkeypatch):
+    import time as _t
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": True}]},
+                    albums={6: {"nb_tracks": 10, "explicit_lyrics": True, "release_date": "2021"}})
+    run = make_run([album()], dz, dry_run=False, retryFailedDownloads="180")
+    run.db.mark_download("deezer", "6", "failed")
+    run.db.mark_download("deezer", "7", "failed")
+    run.db.execute("UPDATE download_history SET ts=? WHERE album_id='6'", (int(_t.time()) - 200 * 86400,))
+    calls = []
+    monkeypatch.setattr(run, "fetch", lambda i: calls.append(i) or (1, []))
+    run.run()
+    assert calls == ["6", "6"]                     # old failure retried (2 attempts)
+    assert run.db.download_status("deezer", "7") == "failed"  # recent failure kept
+
+
+def test_failed_downloads_never_retried_with_zero(make_run, monkeypatch):
+    import time as _t
+    dz = FakeDeezer(artist_albums={"27": [{"id": 6, "title": "The Album", "explicit_lyrics": True}]},
+                    albums={6: {"nb_tracks": 10, "explicit_lyrics": True, "release_date": "2021"}})
+    run = make_run([album()], dz, dry_run=False, retryFailedDownloads="0")
+    run.db.mark_download("deezer", "6", "failed")
+    run.db.execute("UPDATE download_history SET ts=0")
+    calls = []
+    monkeypatch.setattr(run, "fetch", lambda i: calls.append(i) or (1, []))
+    run.run()
+    assert calls == []
